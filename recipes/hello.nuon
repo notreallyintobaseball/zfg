@@ -26,6 +26,7 @@ shout = false
         "sh {src}/build.sh {flags}"
         "mkdir -p {home}/.local/bin && ln -sf {prefix}/bin/hello {home}/.local/bin/hello"
       ]
+      remove: ["rm -f {home}/.local/bin/hello"]
     }
   }
 }

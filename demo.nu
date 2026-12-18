@@ -1,6 +1,9 @@
 #!/usr/bin/env nu
-# End-to-end demo. Safe to run anywhere: everything happens under demo/.work,
-# nothing needs root, and the kitty examples are dry runs.
+# Declarative demo: we only ever edit the desired-state file and run `apply`.
+# zfg works out what to install, reinstall, repair or remove.
+#
+# Everything happens under demo/.work, nothing needs root, and the kitty
+# examples are dry runs.
 #
 #   nu demo.nu
 
@@ -10,50 +13,27 @@ def --wrapped zfg [...args] {
   run-external $nu.current-exe ($ROOT | path join "zfg.nu") ...$args
 }
 
-def banner [text: string] {
-  print $"\n(ansi cyan_bold)### ($text)(ansi reset)"
-}
-
 def --wrapped git-quiet [dir: path, ...args] {
   ^git -C $dir -c user.name=demo -c user.email=demo@example.com ...$args
 }
 
+def banner [text: string] {
+  print $"\n(ansi cyan_bold)### ($text)(ansi reset)"
+}
+
+def show-file [path: path] {
+  print $"(ansi dark_gray)--- ($path | path basename) ---(ansi reset)"
+  open --raw $path | print
+}
+
 let work = ($ROOT | path join "demo" ".work")
 let home = ($work | path join "home")
+let desired = ($work | path join "system.nuon")
 if ($work | path exists) { rm -rf $work }
 mkdir $home
 
-banner "1. Recipes in the registry"
-zfg list-recipes --home $home
-
-banner "2. A recipe is plain data (kitty)"
-print "flavors in recipes/kitty.nuon:"
-open ($ROOT | path join "recipes" "kitty.nuon") | get flavors | columns | str join ", " | print
-
-banner "3. Kitty, flavor dnf (dry run)"
-zfg plan kitty --manager dnf --home $home
-
-banner "4. Kitty, flavor source with an extra build flag (dry run)"
-zfg plan kitty --flavor source --manager dnf --home $home --extra-flags "--debug"
-
-banner "5. Real install: hello, built from a local directory"
-zfg install hello --home $home
-print "running the installed binary:"
-run-external ($home | path join ".local" "bin" "hello")
-print "config written:"
-open --raw ($home | path join ".config" "hello" "hello.conf") | print
-
-banner "6. Re-install after hand-editing the config (a backup is kept)"
-"greeting = hacked\n" | save --force ($home | path join ".config" "hello" "hello.conf")
-zfg install hello --home $home | ignore
-let conf = ($home | path join ".config" "hello" "hello.conf")
-print "restored config:"
-open --raw $conf | print
-print "backup of the hand-edited file:"
-open --raw $"($conf).zfg-bak" | print
-
-banner "7. Recipes and sources from git"
-# Fake "remote" 1: the program source, tagged v2.0
+# Two fake "remotes" so the git paths are exercised without network access:
+# a source repository tagged v2.0, and a recipe repository pointing at it.
 let src_repo = ($work | path join "hello-remote")
 mkdir $src_repo
 cp ($ROOT | path join "demo" "hello-src" "build.sh") $src_repo
@@ -62,7 +42,6 @@ git-quiet $src_repo add .
 git-quiet $src_repo commit --quiet -m "hello 2.0"
 git-quiet $src_repo tag v2.0
 
-# Fake "remote" 2: a recipe repository whose recipe points at the source repo
 let recipe_repo = ($work | path join "recipes-remote")
 mkdir ($recipe_repo | path join "recipes")
 {
@@ -79,6 +58,7 @@ mkdir ($recipe_repo | path join "recipes")
         "sh {src}/build.sh {flags}"
         "mkdir -p {home}/.local/bin && ln -sf {prefix}/bin/hello {home}/.local/bin/hello-git"
       ]
+      remove: ["rm -f {home}/.local/bin/hello-git"]
     }
   }
 } | to nuon --indent 2 | save --force ($recipe_repo | path join "recipes" "hello-git.nuon")
@@ -86,21 +66,75 @@ mkdir ($recipe_repo | path join "recipes")
 git-quiet $recipe_repo add .
 git-quiet $recipe_repo commit --quiet -m "add hello-git recipe"
 
-# A registry that lists the local recipes plus the remote recipe repository
-let registry = ($work | path join "registry.nuon")
-[
+let registry = [
   {kind: local, path: ($ROOT | path join "recipes")}
   {kind: git, url: $"file://($recipe_repo)", ref: "main", path: "recipes"}
-] | to nuon --indent 2 | save --force $registry
+]
 
-print "recipes visible with the git registry:"
-zfg list-recipes --home $home --registry $registry
+def write-desired [packages: list] {
+  {registry: $registry, packages: $packages}
+  | to nuon --indent 2
+  | save --force $desired
+}
 
-zfg install hello-git --home $home --registry $registry
-print "running the git-built binary:"
-run-external ($home | path join ".local" "bin" "hello-git")
+def hello-bin [name: string = "hello"] {
+  $home | path join ".local" "bin" $name
+}
 
-banner "8. What zfg has installed"
+# ---------------------------------------------------------------------------
+banner "1. Desired state: just `hello`"
+write-desired [hello]
+show-file $desired
+print "plan:"
+zfg plan --file $desired --home $home
+
+banner "2. apply"
+zfg apply --file $desired --home $home
+print "installed binary says:"
+run-external (hello-bin)
+
+banner "3. Run plan again: already in sync, nothing happens"
+zfg plan --file $desired --home $home
+
+banner "4. Edit the file: add hello-git (from the git registry) and pass a flag to hello"
+write-desired [
+  {name: hello, flags: ["--greeting=howdy"]}
+  hello-git
+]
+show-file $desired
+zfg apply --file $desired --home $home
+print "binaries now say:"
+run-external (hello-bin)
+run-external (hello-bin "hello-git")
+
+banner "5. Drift: someone edits ~/.config/hello/hello.conf by hand"
+let conf = ($home | path join ".config" "hello" "hello.conf")
+"greeting = hacked\n" | save --force $conf
+zfg apply --file $desired --home $home
+print "config is restored:"
+open --raw $conf | print
+print "hand edit kept as backup:"
+open --raw $"($conf).zfg-bak" | print
+
+banner "6. Edit the file: remove `hello`"
+write-desired [hello-git]
+show-file $desired
+zfg apply --file $desired --home $home
+print $"hello binary still exists? (hello-bin | path exists)"
+print $"hello config still exists? ($conf | path exists)"
+print $"hello-git binary still exists? (hello-bin "hello-git" | path exists)"
+
+banner "7. What zfg manages now"
 zfg installed --home $home
+
+banner "8. Kitty from the desired state (dry run only; needs a real Fedora to apply)"
+let kitty_home = ($work | path join "kitty-home")
+mkdir $kitty_home
+{
+  manager: dnf
+  registry: $registry
+  packages: [{name: kitty, flavor: source, flags: ["--debug"]}]
+} | to nuon --indent 2 | save --force ($work | path join "kitty.nuon")
+zfg plan --file ($work | path join "kitty.nuon") --home $kitty_home
 
 print $"\n(ansi green)demo finished(ansi reset). Files are under ($work)"

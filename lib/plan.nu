@@ -1,19 +1,23 @@
-# Turn a recipe + options into an ordered list of actions.
+# Resolve one recipe + the user's choices into a concrete package spec.
 #
-# Planning is pure: nothing is fetched or executed here, so `zfg plan` and
-# `zfg install --dry-run` show exactly what `zfg install` would do.
+# Resolving is pure: nothing is fetched or executed. The result carries
+#   install      actions that install the package (no config files)
+#   remove       actions that undo `install`; stored in the state file so the
+#                package can be removed even after its recipe is gone
+#   configs      config files to manage, with content hashes
+#   fingerprint  hash of everything that requires a reinstall when it changes
 #
-# Action kinds: pkg | fetch | sh | config | state
+# Action kinds: pkg | fetch | sh | config | rm-config | state-set | state-forget
 
 const MANAGERS = {
-  dnf: [dnf install -y]
-  apt: [apt-get install -y]
-  pacman: [pacman -S --needed --noconfirm]
+  dnf: {install: [dnf install -y], remove: [dnf remove -y]}
+  apt: {install: [apt-get install -y], remove: [apt-get remove -y]}
+  pacman: {install: [pacman -S --needed --noconfirm], remove: [pacman -Rs --noconfirm]}
 }
 
 def detect-manager [] {
   if (which dnf | is-not-empty) { "dnf" } else if (which apt-get | is-not-empty) { "apt" } else if (which pacman | is-not-empty) { "pacman" } else {
-    error make {msg: "no supported package manager found (dnf, apt, pacman); pass --manager"}
+    error make {msg: "no supported package manager found (dnf, apt, pacman); set `manager` in the desired-state file"}
   }
 }
 
@@ -31,13 +35,32 @@ def expand-home [p: string, home: path] {
   $p | str replace --regex '^~' $home
 }
 
-def pkg-action [manager: string, pkgs: list<string>, why: string] {
-  let argv = (priv | append ($MANAGERS | get $manager) | append $pkgs)
+def abs-or-root [root: path, p: string] {
+  let e = ($p | str replace --regex '^~' $nu.home-dir)
+  if ($e | str starts-with "/") { $e } else { $root | path join $e }
+}
+
+def pkg-action [manager: string, verb: string, pkgs: list<string>, why: string] {
+  if $manager not-in ($MANAGERS | columns) {
+    error make {msg: $"unsupported package manager '($manager)'"}
+  }
+  let argv = (priv | append ($MANAGERS | get $manager | get $verb) | append $pkgs)
   {kind: pkg, desc: $why, detail: ($argv | str join " "), argv: $argv}
 }
 
-# o: {flavor, home, prefix, manager, no_deps, no_config, extra_flags, root}
-export def build-plan [pkg: record, o: record] {
+def sh-action [desc: string, script: string] {
+  {kind: sh, desc: $desc, detail: $script, script: $script}
+}
+
+# Guard against a prefix such as "/" or $HOME, because removal runs rm -rf on it.
+def check-prefix [prefix: string, home: string] {
+  if ($prefix | path split | length) < 3 or $prefix == $home {
+    error make {msg: $"refusing prefix '($prefix)': it must be a dedicated directory at least two levels deep"}
+  }
+}
+
+# o: {flavor, prefix, manager, extra_flags, home, root}   (flavor/prefix/manager may be null)
+export def resolve-package [pkg: record, o: record] {
   let fname = ($o.flavor | default $pkg.default_flavor)
   if $fname not-in ($pkg.flavors | columns) {
     error make {msg: $"'($pkg.name)' has no flavor '($fname)'. Available: ($pkg.flavors | columns | str join ', ')"}
@@ -47,28 +70,31 @@ export def build-plan [pkg: record, o: record] {
   let work = ($o.home | path join ".cache" "zfg" "build" $"($pkg.name)-($version)")
   let prefix = ($o.prefix | default ($o.home | path join ".local" "opt" $pkg.name))
 
-  mut actions = []
-  mut src = ""
+  mut install = []
+  mut remove = []
 
   if $f.kind == "system" {
-    $actions = ($actions | append (pkg-action $f.manager $f.packages $"install ($pkg.name) from ($f.manager)"))
+    $install = [(pkg-action $f.manager install $f.packages $"install ($pkg.name) from ($f.manager)")]
+    $remove = [(pkg-action $f.manager remove $f.packages $"remove ($pkg.name) via ($f.manager)")]
   } else {
-    let manager = if $o.manager != null { $o.manager } else if $o.no_deps { "none" } else { detect-manager }
-    if not $o.no_deps {
-      let deps = ($f.deps? | default {} | get -o $manager | default [])
+    check-prefix $prefix $o.home
+
+    let deps_by_manager = ($f.deps? | default {})
+    if ($deps_by_manager | columns | is-not-empty) {
+      let manager = if $o.manager != null { $o.manager } else { detect-manager }
+      let deps = ($deps_by_manager | get -o $manager | default [])
       if ($deps | is-not-empty) {
-        $actions = ($actions | append (pkg-action $manager $deps $"build dependencies via ($manager)"))
+        $install = ($install | append (pkg-action $manager install $deps $"build dependencies via ($manager)"))
       }
     }
 
+    mut src = ""
     match $f.source.type {
-      "local" => {
-        $src = (abs-or-root $o.root $f.source.path)
-      }
+      "local" => { $src = (abs-or-root $o.root $f.source.path) }
       "git" => {
         $src = ($work | path join "src")
         let rev = ($f.source.rev? | default "HEAD")
-        $actions = ($actions | append {
+        $install = ($install | append {
           kind: fetch
           desc: $"fetch source from git ($f.source.url) @ ($rev)"
           detail: $"git clone --depth 1 --branch ($rev) ($f.source.url) ($src)"
@@ -85,41 +111,34 @@ export def build-plan [pkg: record, o: record] {
     let vars = ($base | insert flags $flags)
 
     for s in ($f.steps? | default []) {
-      let script = (render $s $vars)
-      $actions = ($actions | append {kind: sh, desc: "run build step", detail: $script, script: $script})
+      $install = ($install | append (sh-action "run build step" (render $s $vars)))
     }
+    for s in ($f.remove? | default []) {
+      $remove = ($remove | append (sh-action "run removal step" (render $s $vars)))
+    }
+    $remove = ($remove | append (sh-action $"delete ($prefix)" $"rm -rf '($prefix)'"))
   }
 
-  if not $o.no_config {
-    for c in ($pkg.configs? | default []) {
-      let path = (expand-home $c.path $o.home)
-      let lines = ($c.content | lines | length)
-      $actions = ($actions | append {
-        kind: config
-        desc: $"write config ($path)"
-        detail: $"($lines) lines, mode ($c.mode? | default '644')"
-        path: $path
-        mode: ($c.mode? | default "644")
-        content: $c.content
-      })
+  let configs = ($pkg.configs? | default [] | each {|c|
+    {
+      path: (expand-home $c.path $o.home)
+      mode: ($c.mode? | default "644")
+      content: $c.content
+      hash: ($c.content | hash sha256)
     }
-  }
+  })
 
-  $actions = ($actions | append {
-    kind: state
-    desc: "record installation"
-    detail: $"($pkg.name) ($version), flavor ($fname)"
+  let fingerprint = ({flavor: $fname, version: $version, install: ($install | select kind detail)}
+    | to json --raw | hash sha256 | str substring 0..15)
+
+  {
     name: $pkg.name
     version: $version
     flavor: $fname
     prefix: $prefix
-    home: $o.home
-  })
-
-  $actions
-}
-
-def abs-or-root [root: path, p: string] {
-  let e = ($p | str replace --regex '^~' $nu.home-dir)
-  if ($e | str starts-with "/") { $e } else { $root | path join $e }
+    install: $install
+    remove: $remove
+    configs: $configs
+    fingerprint: $fingerprint
+  }
 }

@@ -1,98 +1,69 @@
 #!/usr/bin/env nu
-# zfg: a small declarative package installer written in Nushell.
+# zfg: declarative package management in Nushell.
 #
+# You describe the machine you want in a file (default: system.nuon). zfg
+# compares that file with what it installed before and works out the changes.
+#
+#   nu zfg.nu plan                 # show what would change
+#   nu zfg.nu apply                # make the machine match the file
+#   nu zfg.nu installed            # what zfg currently manages
 #   nu zfg.nu list-recipes
 #   nu zfg.nu show kitty
-#   nu zfg.nu plan kitty --flavor source --manager dnf
-#   nu zfg.nu install kitty --dry-run
-#   nu zfg.nu installed
 
-use lib/recipe.nu [recipe-dirs find-recipe list-all]
-use lib/plan.nu [build-plan]
+use lib/recipe.nu [find-recipe list-all]
+use lib/reconcile.nu [desired-dirs load-desired diff]
 use lib/run.nu [show-plan execute list-installed]
 
 const ROOT = (path self .)
 
-def opts [
-  flavor: any, home: any, prefix: any, manager: any,
-  no_deps: bool, no_config: bool, extra_flags: string
-] {
-  {
-    flavor: $flavor
-    home: ($home | default $nu.home-dir)
-    prefix: $prefix
-    manager: $manager
-    no_deps: $no_deps
-    no_config: $no_config
-    extra_flags: ($extra_flags | split row " " | where $it != "")
-    root: $ROOT
-  }
-}
-
-def load [name: string, o: record, registry: any] {
-  let dirs = (recipe-dirs $ROOT $o.home $registry)
-  find-recipe $name $dirs
+def reconcile [file: path, home: path] {
+  let desired = (load-desired $file $ROOT $home)
+  diff $desired (list-installed $home)
 }
 
 def main [] {
   help main
 }
 
-# List recipes found in the registry
-def "main list-recipes" [--home: path, --registry: path] {
-  let home = ($home | default $nu.home-dir)
-  list-all (recipe-dirs $ROOT $home $registry)
-}
-
-# Print a recipe as data
-def "main show" [name: string, --home: path, --registry: path] {
-  let o = (opts null $home null null false false "")
-  load $name $o $registry | reject _file
-}
-
-# Show what an install would do, without doing it
+# Show what must change to reach the desired state. Changes nothing.
 def "main plan" [
-  name: string
-  --flavor (-f): string
-  --home: path          # base directory for configs, cache and state (default: your home)
-  --prefix: path        # install prefix for build flavors
-  --manager: string     # dnf | apt | pacman (default: auto-detect)
-  --no-deps             # skip build dependency installation
-  --no-config           # skip writing config files
-  --extra-flags: string = ""   # space-separated, appended to {flags}
-  --registry: path
+  --file (-f): path = "system.nuon"   # desired-state file
+  --home: path                        # base dir for configs, cache and state (default: your home)
 ] {
-  let o = (opts $flavor $home $prefix $manager $no_deps $no_config $extra_flags)
-  let pkg = (load $name $o $registry)
-  print $"(ansi attr_bold)($pkg.name)(ansi reset), recipe from ($pkg._file)"
-  show-plan (build-plan $pkg $o)
+  let home = ($home | default $nu.home-dir)
+  show-plan (reconcile $file $home)
 }
 
-# Install a package
-def "main install" [
-  name: string
-  --flavor (-f): string
+# Make the machine match the desired-state file
+def "main apply" [
+  --file (-f): path = "system.nuon"
   --home: path
-  --prefix: path
-  --manager: string
-  --no-deps
-  --no-config
-  --extra-flags: string = ""   # space-separated, appended to {flags}
-  --registry: path
-  --dry-run             # same as `plan`
+  --dry-run                           # same as `plan`
 ] {
-  let o = (opts $flavor $home $prefix $manager $no_deps $no_config $extra_flags)
-  let pkg = (load $name $o $registry)
-  let actions = (build-plan $pkg $o)
+  let home = ($home | default $nu.home-dir)
+  let changes = (reconcile $file $home)
   if $dry_run {
-    show-plan $actions
+    show-plan $changes
   } else {
-    execute $actions
-    print $"(ansi green)done(ansi reset): ($pkg.name) installed"
+    show-plan $changes
+    print ""
+    execute $changes $home
   }
 }
 
-# Show packages installed by zfg
+# Packages zfg currently manages
 def "main installed" [--home: path] {
-  list-installed ($home | default $nu.home-dir)
+  list-installed ($home | default $nu.home-dir) | select name version flavor prefix installed_at
+}
+
+# Recipes available through the registries in the desired-state file
+def "main list-recipes" [--file (-f): path = "system.nuon", --home: path] {
+  let home = ($home | default $nu.home-dir)
+  list-all (desired-dirs $file $home)
+}
+
+# Print a recipe as data
+def "main show" [name: string, --file (-f): path = "system.nuon", --home: path] {
+  let home = ($home | default $nu.home-dir)
+  find-recipe $name (desired-dirs $file $home) | reject _file
 }

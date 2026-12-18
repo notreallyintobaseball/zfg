@@ -60,6 +60,7 @@ foreground #cdd6f4
         "cd {src} && python3 setup.py linux-package {flags}"
         "mkdir -p {home}/.local/bin && ln -sf {prefix}/bin/kitty {home}/.local/bin/kitty"
       ]
+      remove: ["rm -f {home}/.local/bin/kitty"]
     }
   }
 }

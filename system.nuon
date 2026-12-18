@@ -1,0 +1,16 @@
+{
+  # Package manager used for build dependencies (default: auto-detect)
+  manager: dnf
+
+  # Where recipes come from. Optional: defaults to the `recipes` dir next to this file.
+  registry: [
+    {kind: local, path: "recipes"}
+    # {kind: git, url: "https://example.com/my-recipes", ref: "main", path: "recipes"}
+  ]
+
+  # The packages that should be present. A bare name uses the recipe's default flavor.
+  packages: [
+    {name: kitty, flavor: dnf}      # or `flavor: source` to build it
+    hello
+  ]
+}

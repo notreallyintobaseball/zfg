@@ -3,17 +3,17 @@
 # Recipes are plain data (.nuon). Loading one never executes code, so recipes
 # fetched from a remote git registry are safe to read.
 
-def abs-or-join [root: path, p: string] {
-  if ($p | str starts-with "/") { $p } else { $root | path join $p }
+def abs-or-join [base: path, p: string] {
+  if ($p | str starts-with "/") { $p } else { $base | path join $p }
 }
 
-# Resolve every registry entry to a local directory of recipes.
-# Git registries are cloned (or updated) under <home>/.cache/zfg/registries.
-export def recipe-dirs [root: path, home: path, registry?: path] {
-  let reg_file = if $registry != null { $registry } else { $root | path join "registry.nuon" }
-  open $reg_file | each {|e|
+# Resolve registry entries to local directories of recipes. Relative local
+# paths are relative to `base`. Git registries are cloned (or updated) under
+# <home>/.cache/zfg/registries.
+export def recipe-dirs [base: path, home: path, entries: list] {
+  $entries | each {|e|
     match $e.kind {
-      "local" => { abs-or-join $root $e.path }
+      "local" => { abs-or-join $base $e.path }
       "git" => {
         let cache = ($home | path join ".cache" "zfg" "registries" ($e.url | hash sha256 | str substring 0..11))
         if ($cache | path exists) {
