@@ -1,0 +1,31 @@
+{
+  name: hello
+  version: "1.0"
+  description: "Tiny demo package that builds from a local directory"
+
+  default_flavor: source
+
+  configs: [
+    {
+      path: "~/.config/hello/hello.conf"
+      mode: "600"
+      content: r#'greeting = hello
+shout = false
+# managed by zfg
+'#
+    }
+  ]
+
+  flavors: {
+    # Build from a local directory (path is relative to the zfg repo)
+    source: {
+      kind: build
+      source: {type: local, path: "demo/hello-src"}
+      flags: ["--prefix={prefix}", "--greeting=hello"]
+      steps: [
+        "sh {src}/build.sh {flags}"
+        "mkdir -p {home}/.local/bin && ln -sf {prefix}/bin/hello {home}/.local/bin/hello"
+      ]
+    }
+  }
+}

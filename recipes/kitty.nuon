@@ -1,0 +1,65 @@
+{
+  name: kitty
+  version: "0.36.4"
+  description: "GPU-accelerated terminal emulator"
+
+  default_flavor: dnf
+
+  # Config files, written the same way whichever flavor is installed
+  configs: [
+    {
+      path: "~/.config/kitty/kitty.conf"
+      mode: "644"
+      content: r#'font_family      JetBrains Mono
+font_size        12.0
+scrollback_lines 10000
+enable_audio_bell no
+include theme.conf
+'#
+    }
+    {
+      path: "~/.config/kitty/theme.conf"
+      mode: "644"
+      content: r#'background #1e1e2e
+foreground #cdd6f4
+'#
+    }
+  ]
+
+  flavors: {
+    # Flavor 1: the distro package
+    dnf: {
+      kind: system
+      manager: dnf
+      packages: [kitty]
+    }
+
+    # Flavor 2: build from source. {src}, {prefix} and {flags} are substituted.
+    source: {
+      kind: build
+      source: {
+        type: git
+        url: "https://github.com/kovidgoyal/kitty"
+        rev: "v0.36.4"
+      }
+      deps: {
+        dnf: [
+          gcc python3-devel golang
+          harfbuzz-devel zlib-devel libpng-devel freetype-devel fontconfig-devel
+          lcms2-devel openssl-devel dbus-devel xxhash-devel simde-devel
+          libxkbcommon-x11-devel wayland-devel wayland-protocols-devel
+          libXcursor-devel libXrandr-devel libXi-devel libXinerama-devel
+          mesa-libGL-devel libcanberra-devel
+        ]
+      }
+      flags: [
+        "--prefix={prefix}"
+        "--update-check-interval=0"
+      ]
+      steps: [
+        "cd {src} && python3 setup.py linux-package {flags}"
+        "mkdir -p {home}/.local/bin && ln -sf {prefix}/bin/kitty {home}/.local/bin/kitty"
+      ]
+    }
+  }
+}
